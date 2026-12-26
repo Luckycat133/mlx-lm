@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.kernels import sparse_attention
+from mlx_lm.kernels.bitlinear import bitlinear_matmul
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.kernels.sparse_attention import indexed_attention
 from mlx_lm.models.muse_spark.kernels import (
@@ -351,6 +352,45 @@ class TestKernels(unittest.TestCase):
             self.assertIsNone(indexed_attention(*inputs()))
         finally:
             mx.set_default_device(device)
+
+    def test_bitlinear_matmul(self):
+        mx.random.seed(7)
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            tol = 1e-4 if dtype == mx.float32 else 2e-2
+            for shape, in_f, out_f, invert in (
+                ((0,), 128, 32, False),
+                ((1,), 128, 4, False),
+                ((1,), 256, 12, True),
+                ((2,), 256, 36, False),
+                ((3,), 130, 20, True),
+                ((4,), 512, 64, False),
+                ((2, 5), 384, 52, False),
+                ((16,), 256, 128, True),
+            ):
+                x = mx.random.normal((*shape, in_f)).astype(dtype)
+                packed = mx.random.randint(0, 256, (out_f // 4, in_f), dtype=mx.uint8)
+                # Restrict each 2-bit code to {0, 1, 2} -> ternary {-1, 0, +1}.
+                packed = (
+                    ((packed & 3) % 3)
+                    | ((((packed >> 2) & 3) % 3) << 2)
+                    | ((((packed >> 4) & 3) % 3) << 4)
+                    | ((((packed >> 6) & 3) % 3) << 6)
+                ).astype(mx.uint8)
+                scale = mx.array([1.25], dtype=dtype)
+                out = bitlinear_matmul(
+                    x,
+                    packed,
+                    scale,
+                    out_features=out_f,
+                    invert_weight_scales=invert,
+                )
+                unpacked = mx.concatenate(
+                    [((packed >> (2 * k)) & 3).astype(mx.int32) - 1 for k in range(4)],
+                    axis=0,
+                ).astype(mx.float32)
+                s = 1.0 / scale.astype(mx.float32) if invert else scale.astype(mx.float32)
+                ref = (x.astype(mx.float32) @ unpacked.T * s).astype(dtype)
+                self._assert_close(out, ref, tol)
 
 
 if __name__ == "__main__":
